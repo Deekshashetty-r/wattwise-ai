@@ -221,3 +221,11 @@ __marimo__/
 
 # Streamlit
 .streamlit/secrets.toml
+
+__pycache__/
+*.pyc
+.env
+*.sqlite3
+data/incoming_bills/*.pdf
+data/processed_bills/*.pdf
+data/failed_bills/*.pdf
