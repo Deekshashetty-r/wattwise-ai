@@ -2,6 +2,7 @@
 WattWise AI automates electricity bill verification, consumption forecasting, early slab-crossing warnings, and savings simulation by connecting UiPath RPA, Python (Pandas &amp; Scikit-Learn), SQLite/JSON, and Streamlit.
 
 # Folder Structure
+```
 wattwise-ai/
 ├── .gitignore
 ├── README.md
@@ -27,3 +28,4 @@ wattwise-ai/
 │   └── test_scenarios.md
 └── uipath/
     └── README_uipath.md     # + exported workflow/notes
+```
