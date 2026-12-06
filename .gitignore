@@ -229,3 +229,29 @@ __pycache__/
 data/incoming_bills/*.pdf
 data/processed_bills/*.pdf
 data/failed_bills/*.pdf
+
+# Python cache & virtual environments
+__pycache__/
+*.py[cod]
+*$py.class
+venv/
+.venv/
+env/
+
+# Environment variables & secrets
+.env
+
+# Local runtime files & temporary PDF drops
+*.db
+*.sqlite3
+data/incoming_bills/*.pdf
+data/processed_bills/*.pdf
+data/failed_bills/*.pdf
+data/extracted_bill.json
+data/alert_payload.json
+
+# OS & editor files
+.DS_Store
+Thumbs.db
+.vscode/
+.idea/
