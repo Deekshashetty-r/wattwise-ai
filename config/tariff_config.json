@@ -1,0 +1,29 @@
+{
+  "board_name": "Default Board",
+  "currency": "INR",
+  "fixed_charge": 50.0,
+  "rounding_tolerance": 1.0,
+  "slab_warning_buffer_units": 10,
+  "slabs": [
+    {
+      "min_units": 0,
+      "max_units": 100,
+      "rate_per_unit": 5.0
+    },
+    {
+      "min_units": 101,
+      "max_units": 200,
+      "rate_per_unit": 7.0
+    },
+    {
+      "min_units": 201,
+      "max_units": 300,
+      "rate_per_unit": 9.0
+    },
+    {
+      "min_units": 301,
+      "max_units": 10000,
+      "rate_per_unit": 11.0
+    }
+  ]
+}
