@@ -1,0 +1,7 @@
+{
+  "consumer_id": "DEMO-001",
+  "billing_month": "2026-11",
+  "units_consumed": 180,
+  "billed_amount": 1240.0,
+  "source_file": "bill_nov_2026.pdf"
+}
