@@ -1,0 +1,21 @@
+Subject: Electricity Bill Alert for {billing_month}
+
+Dear WattWise AI Consumer,
+
+This is your electricity bill update for {billing_month}.
+
+Consumer ID: {consumer_id}
+Bill audit status: {audit_status}
+Forecast consumption: {forecast_units} units
+Next tariff slab threshold: {next_slab_threshold} units
+
+Tariff slab warning: Your forecast consumption is approaching or may have crossed
+the next electricity tariff slab threshold. Consumption at or above this
+threshold may be charged at a higher tariff rate. Consider reviewing your usage
+to help avoid an unexpected increase in your bill.
+
+Ways to save energy:
+{savings_tips}
+
+Thank you,
+WattWise AI
