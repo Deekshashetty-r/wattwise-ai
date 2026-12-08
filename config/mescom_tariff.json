@@ -1,0 +1,29 @@
+{
+  "board_name": "MESCOM Domestic LT-2",
+  "currency": "INR",
+  "fixed_charge": 110.0,
+  "rounding_tolerance": 2.0,
+  "slab_warning_buffer_units": 15,
+  "slabs": [
+    {
+      "min_units": 0,
+      "max_units": 100,
+      "rate_per_unit": 5.5
+    },
+    {
+      "min_units": 101,
+      "max_units": 200,
+      "rate_per_unit": 7.0
+    },
+    {
+      "min_units": 201,
+      "max_units": 300,
+      "rate_per_unit": 8.5
+    },
+    {
+      "min_units": 301,
+      "max_units": null,
+      "rate_per_unit": 10.0
+    }
+  ]
+}
