@@ -456,9 +456,11 @@ def main() -> None:
         <style>
         .block-container {padding-top: 1.6rem; padding-bottom: 2rem;}
         [data-testid="stMetric"] {
-            background: #f8fafc; border: 1px solid #e2e8f0;
+            background: #f8fafc; color: #111827 !important;
+            border: 1px solid #e2e8f0;
             padding: 1rem; border-radius: 0.75rem;
         }
+        [data-testid="stMetric"] * {color: #111827 !important;}
         </style>
         """,
         unsafe_allow_html=True,
