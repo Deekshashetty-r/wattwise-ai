@@ -166,6 +166,26 @@ def get_bill_history(consumer_id: str) -> List[Dict[str, Any]]:
         connection.close()
 
 
+def recalculate_bill(
+    bill: Mapping[str, Any],
+    tariff: Mapping[str, Any],
+) -> Dict[str, Any]:
+    """Re-audit stored bill amounts against the currently configured tariff."""
+    audit = audit_bill(
+        {
+            "units_consumed": bill["units_consumed"],
+            "billed_amount": bill["billed_amount"],
+        },
+        tariff,
+    )
+    return {
+        **bill,
+        "expected_amount": audit["expected_amount"],
+        "audit_status": audit["status"],
+        "discrepancy": audit["difference"],
+    }
+
+
 def slab_breakdown(
     units: float,
     tariff: Mapping[str, Any],
@@ -286,7 +306,10 @@ def render_intake(tariff: Mapping[str, Any]) -> None:
 
 
 def render_dashboard(tariff: Mapping[str, Any], consumer_id: str) -> None:
-    history = get_bill_history(consumer_id)
+    history = [
+        recalculate_bill(bill, tariff)
+        for bill in get_bill_history(consumer_id)
+    ]
     if not history:
         st.info("No bills found for this consumer. Add one from the sidebar.")
         return
@@ -421,10 +444,7 @@ def render_dashboard(tariff: Mapping[str, Any], consumer_id: str) -> None:
 
     before_units = float(latest["units_consumed"])
     after_units = max(0.0, before_units - reductions)
-    before_bill = audit_bill(
-        {"units_consumed": before_units, "billed_amount": 0},
-        tariff,
-    )["expected_amount"]
+    before_bill = latest["expected_amount"]
     after_bill = audit_bill(
         {"units_consumed": after_units, "billed_amount": 0},
         tariff,
