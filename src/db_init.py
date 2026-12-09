@@ -1,14 +1,33 @@
 """Initialize the WattWise AI SQLite database and optional demo history."""
 
 import argparse
+import json
 import sqlite3
 from datetime import datetime
 from pathlib import Path
-from typing import Iterable, Optional
+from typing import Any, Mapping, Optional
+
+try:
+    from src.audit import audit_bill
+except ImportError:  # Allow running `python src/db_init.py` directly.
+    from audit import audit_bill
 
 
 PROJECT_ROOT = Path(__file__).resolve().parent.parent
 DB_PATH = PROJECT_ROOT / "db" / "wattwise.db"
+TARIFF_PATH = PROJECT_ROOT / "config" / "tariff_config.json"
+
+DEFAULT_TARIFF: dict[str, Any] = {
+    "fixed_charge": 50.0,
+    "rounding_tolerance": 1.0,
+    "slab_warning_buffer_units": 10,
+    "slabs": [
+        {"min_units": 0, "max_units": 100, "rate_per_unit": 5.0},
+        {"min_units": 101, "max_units": 200, "rate_per_unit": 7.0},
+        {"min_units": 201, "max_units": 300, "rate_per_unit": 9.0},
+        {"min_units": 301, "max_units": 10000, "rate_per_unit": 11.0},
+    ],
+}
 
 
 SCHEMA = """
@@ -98,15 +117,26 @@ def month_shift(year: int, month: int, offset: int) -> str:
     return f"{shifted_year}-{shifted_month_index + 1:02d}"
 
 
+def _load_seed_tariff(tariff: Optional[Mapping[str, Any]]) -> Mapping[str, Any]:
+    if tariff is not None:
+        return tariff
+    if TARIFF_PATH.exists():
+        with TARIFF_PATH.open("r", encoding="utf-8") as tariff_file:
+            return json.load(tariff_file)
+    return DEFAULT_TARIFF
+
+
 def seed_sample_history(
     connection: sqlite3.Connection,
     months: int = 12,
     consumer_id: str = "DEMO-001",
+    tariff: Optional[Mapping[str, Any]] = None,
 ) -> int:
-    """Insert deterministic sample bill history without duplicating existing rows."""
+    """Insert or refresh deterministic sample bill history without duplicating rows."""
     if months < 6 or months > 12:
         raise ValueError("months must be between 6 and 12")
 
+    active_tariff = _load_seed_tariff(tariff)
     now = datetime.now()
     units_by_month = (
         118.0,
@@ -124,14 +154,24 @@ def seed_sample_history(
     )
     inserted = 0
 
+    units_window = units_by_month[-months:]
     for offset in range(-(months - 1), 1):
         billing_month = month_shift(now.year, now.month, offset)
-        units = units_by_month[offset + months - 1]
-        expected_amount = round(50.0 + (units * 7.0), 2)
-        billed_amount = round(expected_amount + (12.5 if offset % 3 == 0 else -5.0), 2)
-        discrepancy = round(billed_amount - expected_amount, 2)
-        audit_status = "MATCH" if abs(discrepancy) <= 1.0 else (
-            "OVERCHARGED" if discrepancy > 0 else "UNDERCHARGED"
+        units = units_window[offset + months - 1]
+        base_audit = audit_bill(
+            {"units_consumed": units, "billed_amount": 0},
+            active_tariff,
+        )
+        if offset == 0:
+            overcharge = 184.5
+        elif offset % 3 == 0:
+            overcharge = 50.0
+        else:
+            overcharge = 0.0
+        billed_amount = round(base_audit["expected_amount"] + overcharge, 2)
+        final_audit = audit_bill(
+            {"units_consumed": units, "billed_amount": billed_amount},
+            active_tariff,
         )
 
         cursor = connection.execute(
@@ -157,9 +197,9 @@ def seed_sample_history(
                 billing_month,
                 units,
                 billed_amount,
-                expected_amount,
-                audit_status,
-                discrepancy,
+                final_audit["expected_amount"],
+                final_audit["status"],
+                final_audit["difference"],
             ),
         )
         inserted += cursor.rowcount

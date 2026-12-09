@@ -196,5 +196,69 @@ class RpaAlertSectionTests(unittest.TestCase):
             )
 
 
+class ConsumerIsolationAndDemoHistoryTests(unittest.TestCase):
+    def setUp(self):
+        self.tariff = {
+            "fixed_charge": 50.0,
+            "rounding_tolerance": 1.0,
+            "slab_warning_buffer_units": 10,
+            "slabs": [
+                {"min_units": 0, "max_units": 100, "rate_per_unit": 5.0},
+                {"min_units": 101, "max_units": 200, "rate_per_unit": 7.0},
+                {"min_units": 201, "max_units": 300, "rate_per_unit": 9.0},
+                {"min_units": 301, "max_units": 10000, "rate_per_unit": 11.0},
+            ],
+        }
+
+    def test_add_demo_history_is_idempotent_and_uses_progressive_tariff(self):
+        with tempfile.TemporaryDirectory() as temp_dir:
+            db_path = Path(temp_dir) / "wattwise.db"
+            first_count = app_module.add_demo_history(self.tariff, db_path=db_path)
+            second_count = app_module.add_demo_history(self.tariff, db_path=db_path)
+
+            self.assertEqual(first_count, 8)
+            self.assertEqual(second_count, 8)
+
+            history = app_module.get_bill_history("DEMO-001", db_path=db_path)
+            self.assertEqual(len(history), 8)
+            self.assertTrue(any(row["audit_status"] == "OVERCHARGED" for row in history))
+            self.assertEqual(history[-1]["units_consumed"], 214.0)
+            self.assertEqual(history[-1]["expected_amount"], 1376.0)
+            self.assertEqual(history[-1]["billed_amount"], 1560.5)
+
+    def test_get_bill_history_isolates_demo_003_from_demo_001(self):
+        with tempfile.TemporaryDirectory() as temp_dir:
+            db_path = Path(temp_dir) / "wattwise.db"
+            payload_path = Path(temp_dir) / "alert_payload.json"
+            app_module.add_demo_history(self.tariff, db_path=db_path)
+            with patch("src.forecast.ALERT_PAYLOAD_PATH", payload_path):
+                app_module.save_bill(
+                    {
+                        "consumer_id": "DEMO-003",
+                        "billing_month": "2026-12",
+                        "units_consumed": 20,
+                        "billed_amount": 400.0,
+                    },
+                    self.tariff,
+                    db_path=db_path,
+                )
+
+            demo3 = app_module.get_bill_history("DEMO-003", db_path=db_path)
+            self.assertEqual(len(demo3), 1)
+            self.assertEqual(demo3[0]["units_consumed"], 20.0)
+            self.assertEqual(app_module.get_bill_history("DEMO-999", db_path=db_path), [])
+
+    def test_parse_bill_pdf_extracts_fields_from_sample_pdf(self):
+        pdf_path = Path("data/processed_bills/bill_dec_2026.pdf")
+        with pdf_path.open("rb") as pdf_file:
+            parsed = app_module.parse_bill_pdf(pdf_file)
+
+        self.assertEqual(parsed["consumer_id"], "DEMO-001")
+        self.assertEqual(parsed["billing_month"], "2026-12")
+        self.assertEqual(parsed["units_consumed"], 214.0)
+        self.assertEqual(parsed["billed_amount"], 1560.5)
+        self.assertTrue(parsed["source_file"].endswith("bill_dec_2026.pdf"))
+
+
 if __name__ == "__main__":
     unittest.main()

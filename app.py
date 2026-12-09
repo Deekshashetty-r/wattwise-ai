@@ -1,16 +1,20 @@
 """Streamlit dashboard for WattWise AI bill auditing and savings simulation."""
 
 import json
+import re
 import sqlite3
 from datetime import datetime
 from pathlib import Path
 from typing import Any, Dict, List, Mapping, Optional, Tuple
 
+import pandas as pd
 import plotly.graph_objects as go
 import streamlit as st
+from pypdf import PdfReader
+from pypdf.errors import PdfReadError
 
 from src.audit import audit_bill
-from src.db_init import DB_PATH, init_database, month_shift
+from src.db_init import DB_PATH, init_database, seed_sample_history
 from src.forecast import forecast_and_check_alert
 from src.simulator_presets import APPLIANCE_PRESETS
 
@@ -25,6 +29,34 @@ SENT_ALERTS_DIR = PROJECT_ROOT / "data" / "sent_alerts"
 def load_tariff() -> Dict[str, Any]:
     with TARIFF_PATH.open("r", encoding="utf-8") as tariff_file:
         return json.load(tariff_file)
+
+
+def parse_bill_pdf(uploaded_file: Any) -> Dict[str, Any]:
+    reader = PdfReader(uploaded_file)
+    text = "\n".join(page.extract_text() or "" for page in reader.pages)
+
+    cid = re.search(r"Consumer ID\s*[:\-]\s*([A-Za-z0-9\-]+)", text, re.I)
+    month = re.search(r"Billing Month\s*[:\-]\s*(\d{4}-\d{2})", text, re.I)
+    units = re.search(r"Units Consumed\s*[:\-]\s*([0-9]+(?:\.[0-9]+)?)", text, re.I)
+    amount = re.search(
+        r"Billed Amount\s*[:\-]\s*(?:₹|INR|Rs\.?)?\s*([0-9,]+(?:\.[0-9]+)?)",
+        text,
+        re.I,
+    )
+
+    if not (cid and month and units and amount):
+        raise ValueError(
+            "Could not find Consumer ID, Billing Month, Units Consumed, "
+            "and Billed Amount in PDF."
+        )
+
+    return {
+        "consumer_id": cid.group(1).strip(),
+        "billing_month": month.group(1).strip(),
+        "units_consumed": float(units.group(1)),
+        "billed_amount": float(amount.group(1).replace(",", "")),
+        "source_file": getattr(uploaded_file, "name", "uploaded.pdf"),
+    }
 
 
 def load_bill_data(raw_data: Mapping[str, Any]) -> Dict[str, Any]:
@@ -99,56 +131,21 @@ def save_bill(
     return {**result, "forecast": forecast}
 
 
-def add_demo_history(tariff: Mapping[str, Any]) -> int:
-    consumer_id = "DEMO-001"
-    now = datetime.now()
-    units_by_month = (72, 79, 84, 90, 94, 98, 103, 108)
-    connection = init_database(DB_PATH)
-    inserted = 0
+def add_demo_history(tariff: Mapping[str, Any], db_path: Path = DB_PATH) -> int:
+    connection = init_database(db_path)
     try:
-        for offset, units in zip(range(-7, 1), units_by_month):
-            billing_month = month_shift(now.year, now.month, offset)
-            bill_data = {
-                "consumer_id": consumer_id,
-                "billing_month": billing_month,
-                "units_consumed": units,
-                "billed_amount": 0,
-            }
-            audit = audit_bill(bill_data, tariff)
-            billed_amount = round(
-                audit["expected_amount"] + (15 if offset % 3 == 0 else 0),
-                2,
-            )
-            final_audit = audit_bill(
-                {**bill_data, "billed_amount": billed_amount},
-                tariff,
-            )
-            cursor = connection.execute(
-                """
-                INSERT OR IGNORE INTO bills (
-                    consumer_id, billing_month, units_consumed, billed_amount,
-                    expected_amount, audit_status, discrepancy
-                ) VALUES (?, ?, ?, ?, ?, ?, ?)
-                """,
-                (
-                    consumer_id,
-                    billing_month,
-                    units,
-                    billed_amount,
-                    final_audit["expected_amount"],
-                    final_audit["status"],
-                    final_audit["difference"],
-                ),
-            )
-            inserted += cursor.rowcount
-        connection.commit()
+        return seed_sample_history(
+            connection,
+            months=8,
+            consumer_id="DEMO-001",
+            tariff=tariff,
+        )
     finally:
         connection.close()
-    return inserted
 
 
-def get_consumers() -> List[str]:
-    connection = init_database(DB_PATH)
+def get_consumers(db_path: Path = DB_PATH) -> List[str]:
+    connection = init_database(db_path)
     try:
         return [
             row[0]
@@ -160,8 +157,8 @@ def get_consumers() -> List[str]:
         connection.close()
 
 
-def get_bill_history(consumer_id: str) -> List[Dict[str, Any]]:
-    connection = sqlite3.connect(str(DB_PATH))
+def get_bill_history(consumer_id: str, db_path: Path = DB_PATH) -> List[Dict[str, Any]]:
+    connection = sqlite3.connect(str(db_path))
     try:
         connection.row_factory = sqlite3.Row
         rows = connection.execute(
@@ -170,7 +167,7 @@ def get_bill_history(consumer_id: str) -> List[Dict[str, Any]]:
                    expected_amount, audit_status, discrepancy
             FROM bills
             WHERE consumer_id = ?
-            ORDER BY billing_month
+            ORDER BY billing_month ASC
             """,
             (consumer_id,),
         ).fetchall()
@@ -312,17 +309,33 @@ def render_rpa_alert_section() -> None:
                 st.code(alert_text, language="text")
 
 
+def _register_consumer_in_session(consumer_id: str) -> None:
+    known = list(st.session_state.get("known_consumers", []))
+    if consumer_id not in known:
+        known.append(consumer_id)
+    st.session_state["known_consumers"] = known
+    st.session_state["selected_consumer"] = consumer_id
+
+
 def render_intake(tariff: Mapping[str, Any]) -> None:
     with st.sidebar:
         st.header("Bill intake")
-        uploaded_file = st.file_uploader("Upload extracted bill JSON", type=["json"])
-        if uploaded_file is not None and st.button("Process uploaded JSON"):
+        uploaded_file = st.file_uploader(
+            "Upload bill PDF or extracted JSON",
+            type=["json", "pdf"],
+        )
+        if uploaded_file is not None and st.button("Process uploaded file"):
             try:
-                bill_data = load_bill_data(json.load(uploaded_file))
+                if uploaded_file.name.lower().endswith(".pdf"):
+                    raw_bill = parse_bill_pdf(uploaded_file)
+                else:
+                    raw_bill = json.load(uploaded_file)
+                bill_data = load_bill_data(raw_bill)
                 result = save_bill(bill_data, tariff)
-            except (json.JSONDecodeError, ValueError, sqlite3.Error) as error:
+            except (json.JSONDecodeError, ValueError, sqlite3.Error, PdfReadError, OSError) as error:
                 st.error(f"Could not process bill: {error}")
             else:
+                _register_consumer_in_session(bill_data["consumer_id"])
                 st.success(
                     f"{result['status']}: expected "
                     f"{format_amount(result['expected_amount'], tariff['currency'])}"
@@ -337,6 +350,7 @@ def render_intake(tariff: Mapping[str, Any]) -> None:
             except (json.JSONDecodeError, ValueError, sqlite3.Error) as error:
                 st.error(f"Could not process extracted bill: {error}")
             else:
+                _register_consumer_in_session(bill_data["consumer_id"])
                 st.success(
                     f"{result['status']}: expected "
                     f"{format_amount(result['expected_amount'], tariff['currency'])}"
@@ -371,6 +385,7 @@ def render_intake(tariff: Mapping[str, Any]) -> None:
                 except (ValueError, sqlite3.Error) as error:
                     st.error(f"Could not save bill: {error}")
                 else:
+                    _register_consumer_in_session(bill_data["consumer_id"])
                     st.success(
                         f"{result['status']}: expected "
                         f"{format_amount(result['expected_amount'], tariff['currency'])}"
@@ -384,25 +399,43 @@ def render_intake(tariff: Mapping[str, Any]) -> None:
             except (ValueError, sqlite3.Error) as error:
                 st.error(f"Could not load demo history: {error}")
             else:
-                st.success(f"Added {inserted} demo bill(s).")
+                _register_consumer_in_session("DEMO-001")
+                st.success(f"Refreshed {inserted} demo bill(s).")
                 st.rerun()
 
 
 def render_dashboard(tariff: Mapping[str, Any], consumer_id: str) -> None:
+    st.subheader(f"Consumer {consumer_id}")
     history = [
         recalculate_bill(bill, tariff)
         for bill in get_bill_history(consumer_id)
     ]
     if not history:
-        st.info("No bills found for this consumer. Add one from the sidebar.")
+        st.info(
+            f"No bills saved yet for {consumer_id}. "
+            "Upload a bill JSON or enter this month's bill on the left."
+        )
         return
 
     latest = history[-1]
     forecast = forecast_and_check_alert(consumer_id, str(DB_PATH), tariff)
     currency = tariff["currency"]
+    projected_next_bill = audit_bill(
+        {"units_consumed": forecast["forecast_units"], "billed_amount": 0},
+        tariff,
+    )["expected_amount"]
+    threshold = forecast["next_slab_threshold"]
+    if threshold is None:
+        slab_risk_status = "Within single configured slab"
+    elif forecast["forecast_slab_risk"]:
+        if forecast["forecast_units"] > threshold:
+            slab_risk_status = f"Crosses / stays in >{threshold:,.0f}-unit slab"
+        else:
+            slab_risk_status = f"Approaching >{threshold:,.0f}-unit slab"
+    else:
+        slab_risk_status = f"Within current slab (next: {threshold:,.0f} kWh)"
 
-    st.subheader(f"Consumer {consumer_id}")
-    cards = st.columns(4)
+    cards = st.columns(5)
     cards[0].metric("Latest bill units", f"{latest['units_consumed']:,.1f} kWh")
     cards[1].metric(
         "Billed vs. expected",
@@ -414,6 +447,16 @@ def render_dashboard(tariff: Mapping[str, Any], consumer_id: str) -> None:
         "Next-month forecast",
         f"{forecast['forecast_units']:,.1f} kWh",
         f"Target {forecast['target_month']}",
+    )
+    cards[4].metric(
+        "Projected next bill",
+        format_amount(projected_next_bill, currency),
+        slab_risk_status,
+    )
+    st.caption(
+        f"**Forecast Usage:** {forecast['forecast_units']:,.1f} kWh  |  "
+        f"**Projected Next Bill (if usage continues):** {format_amount(projected_next_bill, currency)}  |  "
+        f"**Slab Risk Status:** {slab_risk_status}"
     )
 
     if forecast["should_alert"]:
@@ -495,13 +538,36 @@ def render_dashboard(tariff: Mapping[str, Any], consumer_id: str) -> None:
         st.caption("No higher slab threshold is defined above the forecast usage.")
 
     st.divider()
+    st.header("Month-wise bill history")
+    history_df = pd.DataFrame([
+        {
+            "Billing Month": row["billing_month"],
+            "Units (kWh)": round(float(row["units_consumed"]), 1),
+            "Billed Amount (₹)": round(float(row["billed_amount"]), 2),
+            "Expected Amount (₹)": round(float(row["expected_amount"]), 2),
+            "Audit Status": row["audit_status"],
+        }
+        for row in history
+    ])
+    if not history_df.empty:
+        st.dataframe(history_df, hide_index=True, width="stretch")
+    else:
+        st.info("No historical bills found for this consumer yet.")
+
+    st.divider()
     st.header("Before vs. after savings simulator")
     st.caption(
         "Select appliance changes and adjust monthly kWh savings. "
         "Your estimated bill updates immediately."
     )
+    baseline_choice = st.radio(
+        "Simulator baseline",
+        ["Latest bill", "Next-month forecast"],
+        horizontal=True,
+        key=f"sim_baseline_{consumer_id}",
+    )
     reductions = 0.0
-    for index, preset in enumerate(APPLIANCE_PRESETS):
+    for preset in APPLIANCE_PRESETS:
         columns = st.columns([0.45, 1.8, 2.4])
         selected = columns[0].checkbox(
             "Apply",
@@ -523,9 +589,15 @@ def render_dashboard(tariff: Mapping[str, Any], consumer_id: str) -> None:
         if selected:
             reductions += saved
 
-    before_units = float(latest["units_consumed"])
+    if baseline_choice == "Next-month forecast":
+        before_units = float(forecast["forecast_units"])
+        before_bill = float(projected_next_bill)
+    else:
+        before_units = float(latest["units_consumed"])
+        before_bill = float(latest["expected_amount"])
+
+    effective_reduction = min(reductions, before_units)
     after_units = max(0.0, before_units - reductions)
-    before_bill = latest["expected_amount"]
     after_bill = audit_bill(
         {"units_consumed": after_units, "billed_amount": 0},
         tariff,
@@ -533,17 +605,27 @@ def render_dashboard(tariff: Mapping[str, Any], consumer_id: str) -> None:
     savings = max(0.0, before_bill - after_bill)
 
     simulator = st.columns(3)
-    simulator[0].metric("Before", f"{before_units:,.1f} kWh")
+    simulator[0].metric(
+        "Before",
+        f"{before_units:,.1f} kWh",
+        f"Expected bill {format_amount(before_bill, currency)}",
+    )
     simulator[1].metric(
         "After",
         f"{after_units:,.1f} kWh",
-        f"−{min(reductions, before_units):,.1f} kWh",
+        f"−{effective_reduction:,.1f} kWh",
     )
     simulator[2].metric(
         "Estimated monthly savings",
         format_amount(savings, currency),
         f"Estimated bill {format_amount(after_bill, currency)}",
     )
+    if reductions > before_units:
+        st.caption(
+            f"Selected reductions ({reductions:,.1f} kWh) exceed the "
+            f"{before_units:,.1f} kWh baseline; usage is clamped at 0.0 kWh "
+            "(fixed tariff charges still apply)."
+        )
 
     render_rpa_alert_section()
 
@@ -578,15 +660,22 @@ def main() -> None:
         st.stop()
 
     render_intake(tariff)
-    consumers = get_consumers()
-    if not consumers:
-        st.info(
-            "Your bill database is empty. Load the demo history or add a bill "
-            "from the sidebar to populate the dashboard."
-        )
-        return
+    consumers = sorted(
+        set(get_consumers())
+        | set(st.session_state.get("known_consumers", []))
+        | {"DEMO-003"}
+    )
+    if (
+        "selected_consumer" in st.session_state
+        and st.session_state["selected_consumer"] not in consumers
+    ):
+        st.session_state["selected_consumer"] = consumers[0]
 
-    selected_consumer = st.selectbox("Consumer", consumers)
+    selected_consumer = st.selectbox(
+        "Consumer",
+        consumers,
+        key="selected_consumer",
+    )
     try:
         render_dashboard(tariff, selected_consumer)
     except (ValueError, sqlite3.Error) as error:
