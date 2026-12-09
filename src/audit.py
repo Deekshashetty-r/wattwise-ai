@@ -125,8 +125,15 @@ def audit_bill(
         rounding=ROUND_HALF_UP,
     )
 
+    if abs(difference) <= tolerance:
+        status = "MATCH"
+    elif difference > 0:
+        status = "OVERCHARGED"
+    else:
+        status = "UNDERCHARGED"
+
     return {
-        "status": "MATCH" if abs(difference) <= tolerance else "MISMATCH",
+        "status": status,
         "expected_amount": float(expected_amount),
         "difference": float(difference),
     }

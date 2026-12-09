@@ -48,12 +48,45 @@ CREATE TABLE IF NOT EXISTS alerts_sent (
 """
 
 
+def _ensure_bills_unique_constraint(connection: sqlite3.Connection) -> None:
+    """Ensure bills has a unique index on (consumer_id, billing_month) for ON CONFLICT upserts."""
+    indexes = connection.execute("PRAGMA index_list('bills')").fetchall()
+    for index in indexes:
+        if not index[2]:  # index[2] == unique flag
+            continue
+        columns = [
+            row[2]
+            for row in connection.execute(f"PRAGMA index_info('{index[1]}')").fetchall()
+        ]
+        if columns == ["consumer_id", "billing_month"]:
+            return
+
+    # Deduplicate legacy rows keeping the latest id before creating unique index.
+    connection.execute(
+        """
+        DELETE FROM bills
+        WHERE id NOT IN (
+            SELECT MAX(id)
+            FROM bills
+            GROUP BY consumer_id, billing_month
+        )
+        """
+    )
+    connection.execute(
+        """
+        CREATE UNIQUE INDEX IF NOT EXISTS idx_bills_consumer_month
+        ON bills (consumer_id, billing_month)
+        """
+    )
+
+
 def init_database(db_path: Path = DB_PATH) -> sqlite3.Connection:
     """Create the database and tables, returning an open connection."""
     db_path = Path(db_path)
     db_path.parent.mkdir(parents=True, exist_ok=True)
     connection = sqlite3.connect(str(db_path))
     connection.executescript(SCHEMA)
+    _ensure_bills_unique_constraint(connection)
     connection.commit()
     return connection
 
@@ -97,13 +130,13 @@ def seed_sample_history(
         expected_amount = round(50.0 + (units * 7.0), 2)
         billed_amount = round(expected_amount + (12.5 if offset % 3 == 0 else -5.0), 2)
         discrepancy = round(billed_amount - expected_amount, 2)
-        audit_status = "match" if abs(discrepancy) <= 1.0 else (
-            "overbilled" if discrepancy > 0 else "underbilled"
+        audit_status = "MATCH" if abs(discrepancy) <= 1.0 else (
+            "OVERCHARGED" if discrepancy > 0 else "UNDERCHARGED"
         )
 
         cursor = connection.execute(
             """
-            INSERT OR IGNORE INTO bills (
+            INSERT INTO bills (
                 consumer_id,
                 billing_month,
                 units_consumed,
@@ -112,6 +145,12 @@ def seed_sample_history(
                 audit_status,
                 discrepancy
             ) VALUES (?, ?, ?, ?, ?, ?, ?)
+            ON CONFLICT(consumer_id, billing_month) DO UPDATE SET
+                units_consumed = excluded.units_consumed,
+                billed_amount = excluded.billed_amount,
+                expected_amount = excluded.expected_amount,
+                audit_status = excluded.audit_status,
+                discrepancy = excluded.discrepancy
             """,
             (
                 consumer_id,

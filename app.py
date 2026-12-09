@@ -18,6 +18,8 @@ from src.simulator_presets import APPLIANCE_PRESETS
 PROJECT_ROOT = Path(__file__).resolve().parent
 TARIFF_PATH = PROJECT_ROOT / "config" / "tariff_config.json"
 EXTRACTED_BILL_PATH = PROJECT_ROOT / "data" / "extracted_bill.json"
+ALERT_PAYLOAD_PATH = PROJECT_ROOT / "data" / "alert_payload.json"
+SENT_ALERTS_DIR = PROJECT_ROOT / "data" / "sent_alerts"
 
 
 def load_tariff() -> Dict[str, Any]:
@@ -52,10 +54,14 @@ def load_bill_data(raw_data: Mapping[str, Any]) -> Dict[str, Any]:
     }
 
 
-def save_bill(bill_data: Mapping[str, Any], tariff: Mapping[str, Any]) -> Dict[str, Any]:
+def save_bill(
+    bill_data: Mapping[str, Any],
+    tariff: Mapping[str, Any],
+    db_path: Path = DB_PATH,
+) -> Dict[str, Any]:
     result = audit_bill(bill_data, tariff)
     discrepancy = result["difference"]
-    connection = init_database(DB_PATH)
+    connection = init_database(db_path)
     try:
         connection.execute(
             """
@@ -63,7 +69,7 @@ def save_bill(bill_data: Mapping[str, Any], tariff: Mapping[str, Any]) -> Dict[s
                 consumer_id, billing_month, units_consumed, billed_amount,
                 expected_amount, audit_status, discrepancy
             ) VALUES (?, ?, ?, ?, ?, ?, ?)
-            ON CONFLICT (consumer_id, billing_month) DO UPDATE SET
+            ON CONFLICT(consumer_id, billing_month) DO UPDATE SET
                 units_consumed = excluded.units_consumed,
                 billed_amount = excluded.billed_amount,
                 expected_amount = excluded.expected_amount,
@@ -83,7 +89,14 @@ def save_bill(bill_data: Mapping[str, Any], tariff: Mapping[str, Any]) -> Dict[s
         connection.commit()
     finally:
         connection.close()
-    return result
+
+    forecast = forecast_and_check_alert(
+        bill_data["consumer_id"],
+        str(db_path),
+        tariff,
+        write_payload_on_duplicate=True,
+    )
+    return {**result, "forecast": forecast}
 
 
 def add_demo_history(tariff: Mapping[str, Any]) -> int:
@@ -229,6 +242,76 @@ def format_amount(amount: Optional[float], currency: str) -> str:
     return f"{symbol}{amount:,.2f}"
 
 
+def render_rpa_alert_section() -> None:
+    st.divider()
+    st.subheader("RPA Alert Payload & Rendered Alert Notice")
+
+    col_json, col_txt = st.columns(2)
+    payload_data: Any = None
+    payload_loaded = False
+
+    with col_json:
+        st.caption("`data/alert_payload.json`")
+        if not ALERT_PAYLOAD_PATH.exists():
+            st.info("No `alert_payload.json` found yet.")
+        else:
+            try:
+                payload_data = json.loads(
+                    ALERT_PAYLOAD_PATH.read_text(encoding="utf-8")
+                )
+            except json.JSONDecodeError as error:
+                st.warning(f"Could not parse alert_payload.json: {error}")
+            except OSError as error:
+                st.warning(f"Could not read alert_payload.json: {error}")
+            except UnicodeError as error:
+                st.warning(f"Could not decode alert_payload.json: {error}")
+            else:
+                payload_loaded = True
+                st.json(payload_data)
+
+    with col_txt:
+        try:
+            alert_files = (
+                sorted(
+                    path
+                    for path in SENT_ALERTS_DIR.glob("alert_*.txt")
+                    if path.is_file()
+                )
+                if SENT_ALERTS_DIR.is_dir()
+                else []
+            )
+        except OSError as error:
+            st.warning(f"Could not list rendered alert files: {error}")
+            alert_files = []
+        consumer_hint = (
+            payload_data.get("consumer_id")
+            if payload_loaded and isinstance(payload_data, Mapping)
+            else None
+        )
+        preferred_name = (
+            f"alert_{consumer_hint}.txt"
+            if isinstance(consumer_hint, str) and consumer_hint
+            else None
+        )
+        target_alert = next(
+            (path for path in alert_files if path.name == preferred_name),
+            alert_files[-1] if alert_files else None,
+        )
+
+        if target_alert is None:
+            st.info("No rendered alert text file found in `data/sent_alerts/`.")
+        else:
+            st.caption(f"`data/sent_alerts/{target_alert.name}`")
+            try:
+                alert_text = target_alert.read_text(encoding="utf-8")
+            except OSError as error:
+                st.warning(f"Could not read rendered alert text: {error}")
+            except UnicodeError as error:
+                st.warning(f"Could not decode rendered alert text: {error}")
+            else:
+                st.code(alert_text, language="text")
+
+
 def render_intake(tariff: Mapping[str, Any]) -> None:
     with st.sidebar:
         st.header("Bill intake")
@@ -333,12 +416,10 @@ def render_dashboard(tariff: Mapping[str, Any], consumer_id: str) -> None:
         f"Target {forecast['target_month']}",
     )
 
-    if forecast["alert_sent"]:
+    if forecast["should_alert"]:
         st.warning(
-            "A new slab warning was prepared for "
-            f"{forecast['target_month']} at "
-            f"{forecast['next_slab_threshold']:,.0f} kWh. "
-            "The alert payload is ready for UiPath."
+            f"{forecast['alert_reason']} "
+            "The alert payload is ready for UiPath (`data/alert_payload.json`)."
         )
 
     st.divider()
@@ -463,6 +544,8 @@ def render_dashboard(tariff: Mapping[str, Any], consumer_id: str) -> None:
         format_amount(savings, currency),
         f"Estimated bill {format_amount(after_bill, currency)}",
     )
+
+    render_rpa_alert_section()
 
 
 def main() -> None:
