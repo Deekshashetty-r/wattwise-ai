@@ -44,6 +44,36 @@ wattwise-ai/
 └── uipath/
     └── README_uipath.md
 ```
+## Architecture Diagram
+```mermaid
+flowchart TD
+    subgraph Intake["1. Bill Intake Layer"]
+        PDF["PDF Bill in data/incoming_bills/"] --> UIPATH["UiPath (Main.xaml)"]
+        UIPATH --> PROC["data/processed_bills/"]
+        UIPATH --> EXTJSON["data/extracted_bill.json"]
+        WEB["Streamlit Sidebar (app.py)"] -->|"Direct .pdf (pypdf) / .json / Manual"| PAYLOAD["Normalized Bill Data"]
+        EXTJSON --> PAYLOAD
+    end
+
+    subgraph Core["2. Storage & Audit Engine"]
+        CFG["config/tariff_config.json"] --> AUDIT["Python Audit Engine (src/audit.py)"]
+        PAYLOAD --> AUDIT
+        AUDIT --> DB[("SQLite: db/wattwise.db<br/>Upsert by consumer_id + billing_month")]
+    end
+
+    subgraph Intel["3. Forecast, Alerts & Simulation"]
+        DB -->|"Chronological History"| FC["Linear Regression Forecast<br/>(Scikit-Learn / src/forecast.py)"]
+        CFG --> FC
+        FC -->|"Forecast kWh + Projected ₹ + Slab Risk"| UI["Streamlit Dashboard (app.py)"]
+        FC -->|"Overcharge / Slab Alert"| ALERTJSON["data/alert_payload.json"]
+        ALERTJSON -->|"UiPath Alert Rendering"| SENT["data/sent_alerts/"]
+        UI --> SIM["Savings Simulator<br/>(Unit Cuts -> New ₹ & Savings)"]
+    end
+```
+
+## Screenshots of the output 
+<img width="1917" height="907" alt="image" src="https://github.com/user-attachments/assets/917fa845-6307-4f60-9ee0-94527ab60cfb" />
+<img width="1916" height="876" alt="image" src="https://github.com/user-attachments/assets/8667e1f3-c402-41d7-8bc7-ae59deef0162" />
 
 ---
 
